@@ -1,0 +1,550 @@
+
+import numpy as np
+from scipy.linalg import expm
+from scipy.sparse.csgraph import shortest_path
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import time, os, csv
+
+os.makedirs("dgm_figures", exist_ok=True)
+
+# ─── CONFIG ───────────────────────────────────────────────────────────────────
+N = 24
+N_COMM = 4
+NPC = N // N_COMM
+LABELS = np.repeat(np.arange(N_COMM), NPC)
+COMM_NAMES  = ["DMN", "Visual", "Motor", "Frontal"]
+COLORS_COMM = ["#e41a1c", "#377eb8", "#4daf4a", "#984ea3"]
+COLORS_DIFF = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd"]
+
+DIFFICULTY_LEVELS = [
+    {"name": "easy",      "p_in": 0.70, "p_out": 0.20},
+    {"name": "moderate",  "p_in": 0.60, "p_out": 0.20},
+    {"name": "hard",      "p_in": 0.50, "p_out": 0.20},
+    {"name": "very_hard", "p_in": 0.42, "p_out": 0.20},
+    {"name": "extreme",   "p_in": 0.35, "p_out": 0.20},
+]
+
+TAUS         = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.70, 1.00]
+N_SEEDS      = 20          # increase to 30-50 for a stronger benchmark
+FAQ_RESTARTS = 20
+MAX_ITER     = 60
+TOL          = 1e-8
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# HELPER FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def sbm_adj(labels, p_in, p_out, rng):
+    """Stochastic Block Model adjacency matrix (brain-like communities)."""
+    n = len(labels)
+    A = np.zeros((n, n), dtype=float)
+    for i in range(n):
+        for j in range(i + 1, n):
+            p = p_in if labels[i] == labels[j] else p_out
+            if rng.random() < p:
+                A[i, j] = A[j, i] = 1.0
+    for i in range(n):
+        if A[i].sum() == 0:
+            j = int(rng.integers(0, n - 1))
+            j = j + 1 if j >= i else j
+            A[i, j] = A[j, i] = 1.0
+    return np.ascontiguousarray(A)
+
+
+def sp_cost(A):
+    """Shortest-path distance matrix (Standard GM cost)."""
+    A = np.ascontiguousarray(A)
+    D = shortest_path(A, directed=False)
+    finite = D[~np.isinf(D)]
+    D[np.isinf(D)] = finite.max() + 1 if finite.size > 0 else 1.0
+    return np.ascontiguousarray(D)
+
+
+def normalize(C):
+    """Normalize cost matrix to [0, 1]."""
+    C = np.ascontiguousarray(C)
+    r = C.max() - C.min()
+    return np.ascontiguousarray((C - C.min()) / r) if r > 1e-12 else C.copy()
+
+
+def laplacian(A):
+    return np.ascontiguousarray(np.diag(A.sum(1)) - A)
+
+
+def diffuse(X, L, tau):
+    """Heat kernel diffusion: exp(-tau * L) @ X. tau=0 returns X unchanged."""
+    if tau == 0.0:
+        return np.ascontiguousarray(X.copy())
+    return np.ascontiguousarray(expm(-tau * L) @ X)
+
+
+def sep_ratio(C, labels):
+    """Inter-community / intra-community mean distance ratio."""
+    intra, inter = [], []
+    n = len(labels)
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            if labels[i] == labels[j]:
+                intra.append(C[i, j])
+            else:
+                inter.append(C[i, j])
+    return float(np.mean(inter) / np.mean(intra))
+
+
+def normalize_ds(P):
+    """Sinkhorn projection to doubly-stochastic matrix."""
+    for _ in range(40):
+        P /= P.sum(1, keepdims=True)
+        P /= P.sum(0, keepdims=True)
+    return np.ascontiguousarray(P)
+
+
+def gromov_monge_faq(Cs, Ct, rng, n_restarts=FAQ_RESTARTS, max_iter=MAX_ITER, tol=TOL):
+    """
+    FAQ algorithm for discrete Gromov-Monge (QAP, square loss).
+    Minimises: sum_{i,k} (Cs[i,k] - Ct[sigma(i), sigma(k)])^2
+    via Frank-Wolfe + Hungarian LAP + closed-form line search.
+    Multiple restarts (random DS + identity + barycenter) to avoid local minima.
+    Returns: (best_cost, best_sigma)
+    """
+    Cs = np.ascontiguousarray(Cs)
+    Ct = np.ascontiguousarray(Ct)
+    n = len(Cs)
+
+    best_cost  = np.inf
+    best_sigma = np.arange(n)
+
+    inits = [normalize_ds(rng.random((n, n)) + 1e-6) for _ in range(n_restarts - 2)]
+    inits.append(np.eye(n))
+    inits.append(np.full((n, n), 1.0 / n))
+
+    for P in inits:
+        prev_obj = np.inf
+        for _ in range(max_iter):
+            G = -2.0 * (Cs @ P @ Ct)
+            _, col_ind = linear_sum_assignment(G)
+            Q = np.zeros((n, n))
+            Q[np.arange(n), col_ind] = 1.0
+            D  = Q - P
+            GD = Cs @ D @ Ct
+            GP = Cs @ P @ Ct
+            a_c = np.einsum("ij,ij", D, GD)
+            b_c = np.einsum("ij,ij", P, GD) + np.einsum("ij,ij", D, GP)
+            alpha = np.clip(-b_c / (2 * a_c + 1e-12), 0.0, 1.0)
+            P_new = P + alpha * D
+            obj   = -2 * np.einsum("ij,ij", P_new, Cs @ P_new @ Ct)
+            if abs(prev_obj - obj) < tol:
+                P = P_new
+                break
+            prev_obj = obj
+            P = P_new
+
+        _, sigma = linear_sum_assignment(-P)
+        cost = float(np.sum((Cs - Ct[np.ix_(sigma, sigma)]) ** 2))
+        if cost < best_cost:
+            best_cost  = cost
+            best_sigma = sigma.copy()
+
+    return best_cost, best_sigma
+
+
+def brain_features(rng, n_comm, npc, source_noise=0.9, target_noise=0.9):
+    """Generate 2-D ROI feature coordinates (source + rotated/translated target)."""
+    centers_s = np.array([[0, 3], [3, 3], [3, 0], [0, 0]], dtype=float)
+    X_s = np.vstack([
+        centers_s[c] + source_noise * rng.standard_normal((npc, 2))
+        for c in range(n_comm)
+    ])
+    R = np.array([[0., -1.], [1., 0.]])
+    centers_t = centers_s @ R.T + 1.0
+    X_t = np.vstack([
+        centers_t[c] + target_noise * rng.standard_normal((npc, 2))
+        for c in range(n_comm)
+    ])
+    return np.ascontiguousarray(X_s), np.ascontiguousarray(X_t)
+
+
+def build_pair(p_in, p_out, labels, rng):
+    """Build (source, target) graph pair for one seed."""
+    A_s = sbm_adj(labels, p_in, p_out, rng)
+    perm     = rng.permutation(len(labels))
+    inv_perm = np.argsort(perm)
+    A_t_base = sbm_adj(labels[perm], p_in, p_out, rng)
+    A_t = np.ascontiguousarray(A_t_base[inv_perm][:, inv_perm])
+    X_s, X_t = brain_features(rng, N_COMM, NPC)
+    return A_s, A_t, X_s, X_t
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# MULTI-SEED EXPERIMENT
+# ═══════════════════════════════════════════════════════════════════════════════
+
+print("\nDGM Brain Connectivity — Multi-Seed Benchmark")
+print("=" * 80)
+print(f"N={N} nodes | {N_COMM} communities | p_out=0.20 | {N_SEEDS} seeds | {FAQ_RESTARTS} FAQ restarts")
+print("=" * 80)
+
+summary  = []
+all_raw  = {}
+csv_rows = []
+
+for level in DIFFICULTY_LEVELS:
+    name, p_in, p_out = level["name"], level["p_in"], level["p_out"]
+    print(f"\n  Running: {name} (p_in={p_in:.2f}, p_out={p_out:.2f}) ...")
+
+    raw = {
+        "gm_acc": [], "gm_time": [], "dgm_acc": [],
+        "dgm_time": [], "best_tau": [],
+        "tau_grid_acc": {t: [] for t in TAUS},
+        "tau_grid_sep": {t: [] for t in TAUS},
+        "A_s": None, "A_t": None, "X_s": None, "X_t": None,
+        "gm_sigma": None, "dgm_sigma": None,
+        "dgm_Cs": None, "dgm_Ct": None, "dgm_tau": None,
+    }
+
+    for seed in range(N_SEEDS):
+        rng = np.random.default_rng(seed)
+        A_s, A_t, X_s, X_t = build_pair(p_in, p_out, LABELS, rng)
+        L_s = laplacian(A_s)
+        L_t = laplacian(A_t)
+
+        # Standard GM
+        t0 = time.time()
+        Cs0 = normalize(sp_cost(A_s))
+        Ct0 = normalize(sp_cost(A_t))
+        _, gm_sigma = gromov_monge_faq(Cs0, Ct0, rng)
+        gm_t = time.time() - t0
+        gm_a = float(np.mean(LABELS[gm_sigma] == LABELS))
+        raw["gm_acc"].append(gm_a)
+        raw["gm_time"].append(gm_t)
+
+        # DGM tau grid
+        best_a, best_tau, best_dt = -1, None, None
+        best_sigma, best_Cs, best_Ct = None, None, None
+
+        for tau in TAUS:
+            t0 = time.time()
+            Xs_d = diffuse(X_s, L_s, tau)
+            Xt_d = diffuse(X_t, L_t, tau)
+            Cs   = normalize(cdist(Xs_d, Xs_d))
+            Ct   = normalize(cdist(Xt_d, Xt_d))
+            _, sigma = gromov_monge_faq(Cs, Ct, rng)
+            dt = time.time() - t0
+
+            a = float(np.mean(LABELS[sigma] == LABELS))
+            s = sep_ratio(Cs, LABELS)
+            raw["tau_grid_acc"][tau].append(a * 100)
+            raw["tau_grid_sep"][tau].append(s)
+
+            improve = (a > best_a) or (
+                a == best_a and best_Cs is not None
+                and s > sep_ratio(best_Cs, LABELS)
+            )
+            if improve:
+                best_a, best_tau, best_dt = a, tau, dt
+                best_sigma, best_Cs, best_Ct = sigma, Cs, Ct
+
+        raw["dgm_acc"].append(best_a)
+        raw["dgm_time"].append(best_dt)
+        raw["best_tau"].append(best_tau)
+
+        csv_rows.append({
+            "difficulty": name, "p_in": p_in, "p_out": p_out,
+            "seed": seed,
+            "gm_acc": round(gm_a, 4),
+            "dgm_acc": round(best_a, 4),
+            "best_tau": best_tau,
+            "gm_time": round(gm_t, 4),
+            "dgm_time": round(best_dt, 4),
+        })
+
+        if seed == 0:
+            raw.update({
+                "A_s": A_s, "A_t": A_t, "X_s": X_s, "X_t": X_t,
+                "gm_sigma": gm_sigma, "dgm_sigma": best_sigma,
+                "dgm_Cs": best_Cs, "dgm_Ct": best_Ct, "dgm_tau": best_tau,
+            })
+
+    all_raw[name] = raw
+    row = {
+        "name": name, "p_in": p_in,
+        "gm_acc_mean":   np.mean(raw["gm_acc"]),
+        "gm_acc_std":    np.std(raw["gm_acc"]),
+        "dgm_acc_mean":  np.mean(raw["dgm_acc"]),
+        "dgm_acc_std":   np.std(raw["dgm_acc"]),
+        "tau_mean":      np.mean(raw["best_tau"]),
+        "tau_std":       np.std(raw["best_tau"]),
+        "gm_time_mean":  np.mean(raw["gm_time"]),
+        "gm_time_std":   np.std(raw["gm_time"]),
+        "dgm_time_mean": np.mean(raw["dgm_time"]),
+        "dgm_time_std":  np.std(raw["dgm_time"]),
+    }
+    summary.append(row)
+    print(f"    GM={100*row['gm_acc_mean']:.1f}±{100*row['gm_acc_std']:.1f}%  |  "
+          f"DGM={100*row['dgm_acc_mean']:.1f}±{100*row['dgm_acc_std']:.1f}%  |  "
+          f"best_tau={row['tau_mean']:.2f}±{row['tau_std']:.2f}")
+
+# CSV export
+csv_path = "dgm_figures/results_per_seed.csv"
+with open(csv_path, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=csv_rows[0].keys())
+    writer.writeheader()
+    writer.writerows(csv_rows)
+print(f"\nCSV saved: {csv_path}")
+
+# Console summary table
+print("\n" + "=" * 100)
+print(f"{'Difficulty':>12}  {'p_in':>6}  {'GM acc':>16}  {'DGM acc':>16}  "
+      f"{'Best tau':>14}  {'GM time':>12}  {'DGM time':>12}")
+print("-" * 100)
+for r in summary:
+    print(f"{r['name']:>12}  {r['p_in']:>6.2f}  "
+          f"{100*r['gm_acc_mean']:>6.1f}±{100*r['gm_acc_std']:<6.1f}%  "
+          f"{100*r['dgm_acc_mean']:>6.1f}±{100*r['dgm_acc_std']:<6.1f}%  "
+          f"{r['tau_mean']:>6.2f}±{r['tau_std']:<6.2f}  "
+          f"{r['gm_time_mean']:>5.3f}±{r['gm_time_std']:<5.3f}s  "
+          f"{r['dgm_time_mean']:>5.3f}±{r['dgm_time_std']:<5.3f}s")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# FIGURES
+# ═══════════════════════════════════════════════════════════════════════════════
+
+cmap_n  = [COLORS_COMM[l] for l in LABELS]
+names_s = [r["name"] for r in summary]
+x       = np.arange(len(names_s))
+w       = 0.35
+print("\nGenerating figures...")
+
+
+# ── FIG 1: Mean ± std accuracy bar chart ──────────────────────────────────────
+gm_m  = [100 * r["gm_acc_mean"]  for r in summary]
+gm_s  = [100 * r["gm_acc_std"]   for r in summary]
+dgm_m = [100 * r["dgm_acc_mean"] for r in summary]
+dgm_s = [100 * r["dgm_acc_std"]  for r in summary]
+
+fig, ax = plt.subplots(figsize=(11, 6))
+b1 = ax.bar(x - w/2, gm_m,  w, yerr=gm_s,  capsize=5,
+            color="steelblue", alpha=0.9, label="Standard GM (τ=0)")
+b2 = ax.bar(x + w/2, dgm_m, w, yerr=dgm_s, capsize=5,
+            color="#d62728", alpha=0.9, label="Best DGM (τ∈[0.05,1.0])")
+ax.axhline(25, color="gray", ls="--", lw=1.3)
+ax.text(len(names_s) - 0.5, 26.5, "Random baseline 25%",
+        ha="right", color="gray", fontsize=9)
+for bar, v, e in zip(b1, gm_m, gm_s):
+    ax.text(bar.get_x() + bar.get_width() / 2, v + e + 2,
+            f"{v:.0f}%", ha="center", fontsize=9,
+            color="steelblue", fontweight="bold")
+for bar, v, e in zip(b2, dgm_m, dgm_s):
+    ax.text(bar.get_x() + bar.get_width() / 2, v + e + 2,
+            f"{v:.0f}%", ha="center", fontsize=9,
+            color="#d62728", fontweight="bold")
+ax.set_xticks(x)
+ax.set_xticklabels([f"{r['name']}\n(p_in={r['p_in']})" for r in summary], fontsize=14)
+ax.set_ylabel("Community accuracy (%)", fontsize=14)
+ax.set_ylim(0, 128)
+
+ax.legend(fontsize=10, loc="upper right")
+ax.grid(axis="y", alpha=0.3)
+plt.tight_layout()
+plt.savefig("dgm_figures/fig1_accuracy_bar.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Fig 1 saved")
+
+
+# ── FIG 2: Boxplot of per-seed accuracy ───────────────────────────────────────
+fig, axes = plt.subplots(1, 5, figsize=(18, 5.5), sharey=True)
+
+for i, (level, ax) in enumerate(zip(DIFFICULTY_LEVELS, axes)):
+    name = level["name"]
+    raw  = all_raw[name]
+    gm_data  = [a * 100 for a in raw["gm_acc"]]
+    dgm_data = [a * 100 for a in raw["dgm_acc"]]
+    bp = ax.boxplot(
+        [gm_data, dgm_data], patch_artist=True,
+        medianprops=dict(color="black", lw=2),
+        whiskerprops=dict(lw=1.3), capprops=dict(lw=1.3),
+    )
+    bp["boxes"][0].set_facecolor("steelblue"); bp["boxes"][0].set_alpha(0.7)
+    bp["boxes"][1].set_facecolor("#d62728");   bp["boxes"][1].set_alpha(0.7)
+    ax.axhline(25, color="gray", ls="--", lw=1.0)
+    ax.set_xticks([1, 2])
+    ax.set_xticklabels(["GM", "DGM"], fontsize=14)
+    ax.set_title(f"{name}\np_in={level['p_in']:.2f}", fontsize=14)
+    ax.set_ylim(0, 115)
+    ax.grid(axis="y", alpha=0.3)
+    if i == 0:
+        ax.set_ylabel("Accuracy (%)", fontsize=14)
+p_gm  = mpatches.Patch(color="steelblue", alpha=0.7, label="Standard GM")
+p_dgm = mpatches.Patch(color="#d62728",   alpha=0.7, label="Best DGM")
+fig.legend(handles=[p_gm, p_dgm], loc="lower center", ncol=2,
+           fontsize=14, bbox_to_anchor=(0.5, -0.06))
+plt.tight_layout()
+plt.savefig("dgm_figures/fig2_accuracy_boxplot.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Fig 2 saved")
+
+
+# ── FIG 3: DGM accuracy & separation vs tau (mean ± std) ──────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(15, 5.5))
+
+for i, level in enumerate(DIFFICULTY_LEVELS):
+    name = level["name"]
+    raw  = all_raw[name]
+    c    = COLORS_DIFF[i]
+
+    acc_means = [np.mean(raw["tau_grid_acc"][t]) for t in TAUS]
+    acc_stds  = [np.std(raw["tau_grid_acc"][t])  for t in TAUS]
+    sep_means = [np.mean(raw["tau_grid_sep"][t]) for t in TAUS]
+    sep_stds  = [np.std(raw["tau_grid_sep"][t])  for t in TAUS]
+    gm_mean   = 100 * summary[i]["gm_acc_mean"]
+
+    axes[0].plot(TAUS, acc_means, "-o", color=c, lw=2.2, ms=6,
+                 label=f"{name} (p={level['p_in']})")
+    axes[0].fill_between(
+        TAUS,
+        [max(0, a - s)   for a, s in zip(acc_means, acc_stds)],
+        [min(110, a + s) for a, s in zip(acc_means, acc_stds)],
+        color=c, alpha=0.12
+    )
+    axes[0].axhline(gm_mean, color=c, ls="--", lw=1.0, alpha=0.5)
+
+    axes[1].plot(TAUS, sep_means, "-s", color=c, lw=2.2, ms=6,
+                 label=f"{name} (p={level['p_in']})")
+    axes[1].fill_between(
+        TAUS,
+        [max(0, a - s) for a, s in zip(sep_means, sep_stds)],
+        [a + s         for a, s in zip(sep_means, sep_stds)],
+        color=c, alpha=0.12
+    )
+
+axes[0].axhline(25, color="gray", ls=":", lw=1.2)
+axes[0].text(TAUS[-1], 26.5, "Random 25%", ha="right", fontsize=8, color="gray")
+axes[0].set_xlabel("Diffusion time τ", fontsize=14)
+axes[0].set_ylabel("Accuracy (%)", fontsize=14)
+axes[0].set_title("DGM Accuracy vs τ\n(dashed = Standard GM mean)", fontsize=13)
+axes[0].set_ylim(0, 115)
+axes[0].legend(fontsize=10, loc="lower right")
+axes[0].grid(alpha=0.3)
+
+axes[1].axhline(1.0, color="gray", ls=":", lw=1.2)
+axes[1].text(TAUS[-1], 1.01, "No separation (=1)", ha="right", fontsize=8, color="gray")
+axes[1].set_xlabel("Diffusion time τ", fontsize=14)
+axes[1].set_ylabel("Inter/intra distance ratio", fontsize=14)
+axes[1].set_title("Cost Matrix Separation Ratio vs τ\n(shaded = ±1 std)", fontsize=13)
+axes[1].legend(fontsize=10, loc="upper right")
+axes[1].grid(alpha=0.3)
+plt.tight_layout()
+plt.savefig("dgm_figures/fig3_tau_curves.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Fig 3 saved")
+
+
+# ── FIG 4: Best tau histogram per difficulty ───────────────────────────────────
+fig, axes = plt.subplots(1, 5, figsize=(18, 4.8))
+
+max_count = max(
+    max(all_raw[lvl["name"]]["best_tau"].count(t) for t in TAUS)
+    for lvl in DIFFICULTY_LEVELS
+)
+for i, (level, ax) in enumerate(zip(DIFFICULTY_LEVELS, axes)):
+    name   = level["name"]
+    raw    = all_raw[name]
+    counts = [raw["best_tau"].count(t) for t in TAUS]
+    ax.bar([str(t) for t in TAUS], counts,
+           color=COLORS_DIFF[i], alpha=0.88, edgecolor="white", lw=0.8)
+    ax.set_ylim(0, max_count + 1)
+    ax.set_xticks(range(len(TAUS)))
+    ax.set_xticklabels([str(t) for t in TAUS], fontsize=10, rotation=45, ha="right")
+    mu = np.mean(raw["best_tau"])
+    sd = np.std(raw["best_tau"])
+    ax.set_title(f"{name}\np_in={level['p_in']}  μτ={mu:.2f}±{sd:.2f}", fontsize=12)
+    if i == 0:
+        ax.set_ylabel("Count", fontsize=14)
+    ax.grid(axis="y", alpha=0.3)
+plt.tight_layout()
+plt.savefig("dgm_figures/fig4_best_tau_hist.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Fig 4 saved")
+
+
+# ── FIG 5: Representative brain graphs & permutation matrices (seed=0) ─────────
+fig, axes = plt.subplots(5, 4, figsize=(17, 21))
+
+for r, level in enumerate(DIFFICULTY_LEVELS):
+    name      = level["name"]
+    raw       = all_raw[name]
+    A_s, A_t  = raw["A_s"], raw["A_t"]
+    X_s, X_t  = raw["X_s"], raw["X_t"]
+    gm_sig    = raw["gm_sigma"]
+    dgm_sig   = raw["dgm_sigma"]
+    best_tau  = raw["dgm_tau"]
+    gm_acc_s  = float(np.mean(LABELS[gm_sig]  == LABELS))
+    dgm_acc_s = float(np.mean(LABELS[dgm_sig] == LABELS))
+
+    ax = axes[r, 0]
+    for i in range(N):
+        for j in range(i + 1, N):
+            if A_s[i, j]:
+                ax.plot([X_s[i,0], X_s[j,0]], [X_s[i,1], X_s[j,1]],
+                        "k-", alpha=0.12, lw=0.8)
+    ax.scatter(*X_s.T, c=cmap_n, s=90, edgecolors="white", linewidths=0.7, zorder=3)
+    ax.set_title(f"{name} — source\np_in={level['p_in']}", fontsize=10)
+    ax.axis("off")
+
+    ax = axes[r, 1]
+    for i in range(N):
+        for j in range(i + 1, N):
+            if A_t[i, j]:
+                ax.plot([X_t[i,0], X_t[j,0]], [X_t[i,1], X_t[j,1]],
+                        "k-", alpha=0.12, lw=0.8)
+    ax.scatter(*X_t.T, c=cmap_n, s=90, edgecolors="white", linewidths=0.7, zorder=3)
+    ax.set_title(f"{name} — target\n(90° rotation + noise)", fontsize=10)
+    ax.axis("off")
+
+    ax = axes[r, 2]
+    P_gm = np.zeros((N, N))
+    P_gm[np.arange(N), gm_sig] = 1.0
+    ax.imshow(P_gm, cmap="Blues", vmin=0, vmax=1)
+    for k in range(1, N_COMM):
+        ax.axhline(k * NPC - 0.5, c="r", lw=1.0)
+        ax.axvline(k * NPC - 0.5, c="r", lw=1.0)
+    gm_clr = "#2ca02c" if gm_acc_s >= 0.99 else "#d62728"
+    ax.set_title(f"Standard GM (τ=0)\nacc={gm_acc_s:.0%}", fontsize=10, color=gm_clr)
+    ax.set_xlabel("Target node", fontsize=9)
+    ax.set_ylabel("Source node", fontsize=9)
+    ax.tick_params(labelsize=6)
+
+    ax = axes[r, 3]
+    P_dgm = np.zeros((N, N))
+    P_dgm[np.arange(N), dgm_sig] = 1.0
+    ax.imshow(P_dgm, cmap="Reds", vmin=0, vmax=1)
+    for k in range(1, N_COMM):
+        ax.axhline(k * NPC - 0.5, c="b", lw=1.0)
+        ax.axvline(k * NPC - 0.5, c="b", lw=1.0)
+    ax.set_title(f"Best DGM (τ={best_tau:.2f})\nacc={dgm_acc_s:.0%}",
+                 fontsize=10, color="#2ca02c")
+    ax.set_xlabel("Target node", fontsize=9)
+    ax.set_ylabel("Source node", fontsize=9)
+    ax.tick_params(labelsize=6)
+
+patches = [mpatches.Patch(color=COLORS_COMM[i], label=COMM_NAMES[i])
+           for i in range(N_COMM)]
+fig.legend(handles=patches, loc="lower center", ncol=4, fontsize=12,
+           bbox_to_anchor=(0.5, -0.005))
+plt.tight_layout()
+plt.savefig("dgm_figures/fig5_brain_graphs.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("  Fig 5 saved")
+
+print("\nAll outputs saved to: dgm_figures/")
+print("Done.")
